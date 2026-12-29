@@ -122,10 +122,10 @@ white-space:nowrap;font-weight:600;font-size:13px}
 color:var(--muted);font:13px/21px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
 border-right:1px solid var(--border);user-select:none}
 #codearea{flex:1;position:relative;min-width:0;min-height:0}
-#hl,#ta{position:absolute;inset:0;margin:0;padding:12px 12px 40px;border:0;outline:0;
+#hl,#ta{position:absolute;inset:0;letter-spacing:0;font-kerning:none;margin:0;padding:12px 12px 40px;border:0;outline:0;
 resize:none;overflow:auto;font:13px/21px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
 tab-size:2;white-space:pre}
-#hl{pointer-events:none;color:var(--text);overflow:hidden}
+#hl{pointer-events:none;color:var(--text);overflow:visible;height:auto;min-height:100%;will-change:transform}
 #ta{background:transparent;color:transparent;caret-color:var(--text);z-index:1}
 #ta::selection{background:rgba(59,130,246,.35)}
 body.wrap #hl,body.wrap #ta{white-space:pre-wrap;word-break:break-all}
@@ -353,8 +353,10 @@ ta.addEventListener("input",()=>{const t=tabs[active];if(!t)return;
  t.content=ta.value;t.dirty=true;renderTabs();updateStatus();
 syncEditor();
  if(autoSave){clearTimeout(ta._as);ta._as=setTimeout(()=>save(true),1200)}});
-ta.addEventListener("scroll",()=>{hl.scrollTop=ta.scrollTop;hl.scrollLeft=ta.scrollLeft;
- $("gutter").scrollTop=ta.scrollTop});
+function syncScroll(){hl.style.transform=
+ `translate(${-ta.scrollLeft}px,${-ta.scrollTop}px)`;
+ $("gutter").scrollTop=ta.scrollTop}
+ta.addEventListener("scroll",syncScroll);
 ta.addEventListener("keydown",e=>{
  if(e.key==="Tab"){e.preventDefault();insertText("  ")}
  else if(e.key==="Enter"){const s=ta.selectionStart,before=ta.value.slice(0,s);
@@ -369,7 +371,7 @@ function syncEditor(){const lines=ta.value.split("\n").length;
   $("gutter").textContent=Array.from({length:lines},(_,i)=>i+1).join("\n")}
  const t=tabs[active];
  hl.innerHTML=(ta.value.length>100000?esc(ta.value):highlight(ta.value))+"\n";
- hl.scrollTop=ta.scrollTop;hl.scrollLeft=ta.scrollLeft;$("gutter").scrollTop=ta.scrollTop}
+ syncScroll()}
 function updateStatus(){const t=tabs[active];
  if(!t){$("status").textContent="就绪";return}
  const upto=ta.value.slice(0,ta.selectionStart),ln=upto.split("\n").length;
