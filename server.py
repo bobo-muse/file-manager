@@ -15,6 +15,8 @@ import os
 import re
 import shutil
 import subprocess
+import threading
+import uuid
 import sys
 import time
 import urllib.parse
@@ -30,6 +32,9 @@ HOME_HOSTS = {h.strip() for h in os.environ.get("FM_HOME_HOSTS", "").split(",") 
 AUTH_PASSWORD = os.environ.get("FM_PASSWORD", "")
 SKIP_DIRS = {".git", "node_modules", ".cache", ".npm", "__pycache__",
              ".venv", "venv", "dist", "build", ".next", "target"}
+DEFAULT_EXCLUDES = sorted(SKIP_DIRS | {
+    ".local", ".bun", ".opencode", ".codex", ".pi", "agents",
+    "downloaded_files"})
 
 PAGE = r"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
@@ -113,12 +118,12 @@ border-bottom:1px solid var(--border);background:var(--surface);overflow-x:auto;
 white-space:nowrap;font-weight:600;font-size:13px}
 #work{flex:1;display:flex;min-height:0;position:relative}
 #codewrap{flex:1;display:flex;min-width:0;min-height:0;background:var(--code);position:relative}
-#gutter{flex:0 0 52px;overflow:hidden;text-align:right;padding:12px 9px 40px 0;
-color:var(--muted);font:13px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+#gutter{flex:0 0 52px;overflow:hidden;white-space:pre;text-align:right;padding:12px 9px 40px 0;
+color:var(--muted);font:13px/21px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
 border-right:1px solid var(--border);user-select:none}
 #codearea{flex:1;position:relative;min-width:0;min-height:0}
 #hl,#ta{position:absolute;inset:0;margin:0;padding:12px 12px 40px;border:0;outline:0;
-resize:none;overflow:auto;font:13px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+resize:none;overflow:auto;font:13px/21px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
 tab-size:2;white-space:pre}
 #hl{pointer-events:none;color:var(--text);overflow:hidden}
 #ta{background:transparent;color:transparent;caret-color:var(--text);z-index:1}
@@ -130,7 +135,8 @@ body.wrap #hl,body.wrap #ta{white-space:pre-wrap;word-break:break-all}
 #findbar{position:absolute;top:8px;right:14px;z-index:5;display:none;gap:6px;align-items:center;
 padding:6px;background:var(--surface);border:1px solid var(--border);border-radius:8px;
 box-shadow:0 6px 24px rgba(0,0,0,.18);max-width:calc(100% - 28px)}
-#findbar.open{display:flex}
+#findbar.open{display:flex;flex-wrap:wrap;justify-content:flex-end}
+#findbar input{width:150px}
 #findinfo{color:var(--muted);font-size:12px;white-space:nowrap}
 #preview{flex:1;display:none;flex-direction:column;min-width:0;min-height:0;
 border-left:1px solid var(--border);background:#fff}
@@ -214,6 +220,11 @@ padding:10px;box-shadow:0 12px 40px rgba(0,0,0,.3)}
 <label><input type="checkbox" id="searchword"> 全词</label>
 <button class="primary" onclick="doSearch()">搜索</button>
 </div>
+<div class="opts">
+<input type="text" id="greplq" placeholder="替换为…" style="flex:1;min-width:0"
+ onkeydown="if(event.key==='Enter')doGlobalReplace()">
+<button onclick="doGlobalReplace()">全部替换</button>
+</div>
 <div id="searchinfo"></div>
 </div>
 <div id="results"><div class="hit">输入关键词后回车。结果在这里滚动，搜索框不会消失。</div></div>
@@ -229,8 +240,17 @@ padding:10px;box-shadow:0 12px 40px rgba(0,0,0,.3)}
 <button id="btn-diff" onclick="showDiff()">Diff</button>
 <button id="btn-fmt" onclick="formatJson()">格式化</button>
 <button id="btn-auto" onclick="toggleAuto()">自动保存</button>
+<button id="btn-settings" onclick="toggleSettings()">设置</button>
 <button id="dl" disabled onclick="download()">下载</button>
 <button class="primary" id="save" disabled onclick="save()">保存 Ctrl+S</button></div>
+<div id="settings" hidden style="flex:0 0 auto;padding:8px 12px;border-bottom:1px solid var(--border);font-size:13px">
+<label style="cursor:pointer"><input type="checkbox" id="set-diffsave"
+ onchange="setDiffSave(this.checked)"> 保存时先打开 Diff 确认，确认后才保存</label>
+<span style="color:var(--muted)">（自动保存不受影响）</span>
+<div style="margin-top:8px">全文搜索/全局替换排除目录（逗号分隔，目录名）：
+<input type="text" id="set-excludes" style="width:min(560px,90%)"
+ onchange="setExcludes(this.value)">
+<button onclick="resetExcludes()">恢复默认</button></div></div>
 <div id="work">
 <div id="codewrap"><div id="gutter">1</div><div id="codearea">
 <pre id="hl" aria-hidden="true"></pre>
@@ -239,11 +259,15 @@ padding:10px;box-shadow:0 12px 40px rgba(0,0,0,.3)}
 <div id="findbar"><input type="text" id="findq" placeholder="查找…" oninput="findCount()"
  onkeydown="if(event.key==='Enter')findStep(event.shiftKey?-1:1)">
 <button onclick="findStep(-1)">上一个</button><button onclick="findStep(1)">下一个</button>
-<span id="findinfo"></span><button onclick="closeFind()">✕</button></div>
+<span id="findinfo"></span><button onclick="closeFind()">✕</button>
+<input type="text" id="replq" placeholder="替换为…"
+ onkeydown="if(event.key==='Enter')replaceOne()">
+<button onclick="replaceOne()">替换</button>
+<button onclick="replaceAll()">全部替换</button></div>
 </div>
 <div id="preview"><iframe id="pvframe" sandbox="allow-scripts allow-same-origin allow-forms allow-modals"></iframe>
 <div id="mdview" hidden></div><div id="imgview"><img id="pvimg" alt=""></div></div>
-<div id="diffview" hidden><div id="diffbar"><span id="difftitle">Diff</span><span id="diffstat"></span><button onclick="closeDiff()">关闭 ✕</button></div><div id="diffbody"></div></div>
+<div id="diffview" hidden><div id="diffbar"><span id="difftitle">Diff</span><span id="diffstat"></span><button id="diff-confirm" class="primary" hidden onclick="confirmDiffSave()">确认保存</button><button onclick="closeDiff()">关闭 ✕</button></div><div id="diffbody"></div></div>
 </div>
 </section>
 </div>
@@ -326,7 +350,8 @@ function closeTab(i){if(tabs[i].dirty&&!confirm("有未保存修改，关闭？"
   $("save").disabled=true;$("dl").disabled=true;renderTabs();syncEditor();renderList();updateStatus()}
  else activate(active)}
 ta.addEventListener("input",()=>{const t=tabs[active];if(!t)return;
- t.content=ta.value;t.dirty=true;renderTabs();syncEditor();updateStatus();
+ t.content=ta.value;t.dirty=true;renderTabs();updateStatus();
+syncEditor();
  if(autoSave){clearTimeout(ta._as);ta._as=setTimeout(()=>save(true),1200)}});
 ta.addEventListener("scroll",()=>{hl.scrollTop=ta.scrollTop;hl.scrollLeft=ta.scrollLeft;
  $("gutter").scrollTop=ta.scrollTop});
@@ -340,9 +365,10 @@ function insertText(txt){const s=ta.selectionStart;
  ta.setRangeText(txt,s,ta.selectionEnd,"end");
  ta.dispatchEvent(new Event("input"))}
 function syncEditor(){const lines=ta.value.split("\n").length;
- $("gutter").innerHTML=Array.from({length:lines},(_,i)=>i+1).join("<br>");
+ if(lines!==syncEditor._lines){syncEditor._lines=lines;
+  $("gutter").textContent=Array.from({length:lines},(_,i)=>i+1).join("\n")}
  const t=tabs[active];
- hl.innerHTML=(ta.value.length>400000?esc(ta.value):highlight(ta.value))+"\n";
+ hl.innerHTML=(ta.value.length>100000?esc(ta.value):highlight(ta.value))+"\n";
  hl.scrollTop=ta.scrollTop;hl.scrollLeft=ta.scrollLeft;$("gutter").scrollTop=ta.scrollTop}
 function updateStatus(){const t=tabs[active];
  if(!t){$("status").textContent="就绪";return}
@@ -353,7 +379,7 @@ function updateStatus(){const t=tabs[active];
 function gotoLine(n){const lines=ta.value.split("\n");let pos=0;
  for(let i=0;i<Math.min(n-1,lines.length);i++)pos+=lines[i].length+1;
  ta.focus();ta.setSelectionRange(pos,pos+(lines[n-1]||"").length);
- ta.scrollTop=Math.max(0,(n-4)*20.8);updateStatus()}
+ ta.scrollTop=Math.max(0,(n-4)*21);updateStatus()}
 
 /* ---------- syntax highlight (lightweight) ---------- */
 const KW=new Set("const let var function return if else for while class extends new import from export default async await try catch throw switch case break continue typeof in of this null undefined true false def print None True False lambda with as pass raise yield".split(" "));
@@ -408,10 +434,28 @@ function showDiff(){const t=tabs[active];if(!t||t.isImg)return;
         `<span class="ln">${o[3]??""}</span><span class="tx">${sign} ${esc(o[1])||" "}</span></div>`});
  if(skip)html+=`<div class="dfold">⋯ 省略 ${skip} 行未改动 ⋯</div>`;
  body.innerHTML=html}
-function closeDiff(){$("diffview").hidden=true}
+function closeDiff(){$("diffview").hidden=true;$("diff-confirm").hidden=true}
+let diffSave=localStorage.getItem("fm-diff-save")==="1";
+const DEFAULT_EXCLUDES=__EXCLUDES_JSON__;
+function getExcludes(){const v=localStorage.getItem("fm-excludes");
+ return v===null?DEFAULT_EXCLUDES.join(","):v}
+function setExcludes(v){localStorage.setItem("fm-excludes",v);
+ $("status").textContent="排除目录已更新"}
+function resetExcludes(){localStorage.removeItem("fm-excludes");
+ $("set-excludes").value=DEFAULT_EXCLUDES.join(",")}
+function toggleSettings(){$("settings").hidden=!$("settings").hidden;
+ $("set-diffsave").checked=diffSave;$("set-excludes").value=getExcludes()}
+function setDiffSave(v){diffSave=v;
+ localStorage.setItem("fm-diff-save",v?"1":"0");
+ $("status").textContent=v?"保存时先 Diff 确认":"保存直接生效"}
+async function confirmDiffSave(){closeDiff();await doSave(false)}
 
 /* ---------- save / misc actions ---------- */
 async function save(silent){const t=tabs[active];if(!t||t.isImg)return;
+ if(diffSave&&!silent){showDiff();$("diff-confirm").hidden=false;
+  $("difftitle").textContent="保存前确认 · "+t.path;return}
+ await doSave(silent)}
+async function doSave(silent){const t=tabs[active];if(!t||t.isImg)return;
  t.content=ta.value;
  try{await post("/api/save",{path:t.path,content:t.content});
   t.dirty=false;t.orig=t.content;renderTabs();
@@ -422,6 +466,7 @@ document.addEventListener("keydown",e=>{
  if((e.ctrlKey||e.metaKey)&&e.key==="s"){e.preventDefault();save()}
  else if((e.ctrlKey||e.metaKey)&&e.key==="p"){e.preventDefault();openQuick()}
  else if((e.ctrlKey||e.metaKey)&&e.key==="f"){e.preventDefault();openFind()}
+ else if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="h"){e.preventDefault();openFind();$("replq").focus()}
  else if(e.key==="Escape"){closeDiff();closeFind();$("quick").classList.remove("open")}});
 async function newItem(type){const name=prompt(type==="dir"?"文件夹名（可带路径）":"文件名（可带路径，如 src/app.js）");
  if(!name)return;const path=cur?cur+"/"+name:name;
@@ -445,7 +490,7 @@ function download(){const t=tabs[active];
 function toggleWrap(){document.body.classList.toggle("wrap");
  $("btn-wrap").classList.toggle("on");syncEditor()}
 let fs=13;function fontSize(d){fs=Math.min(20,Math.max(11,fs+d));
- [ta,hl,$("gutter")].forEach(el=>el.style.fontSize=fs+"px");syncEditor()}
+ [ta,hl,$("gutter")].forEach(el=>{el.style.fontSize=fs+"px";el.style.lineHeight=Math.round(fs*1.6)+"px"});syncEditor()}
 function toggleAuto(){autoSave=!autoSave;$("btn-auto").classList.toggle("on",autoSave);
  $("status").textContent=autoSave?"自动保存开（停打 1.2 秒存）":"自动保存关"}
 function formatJson(){const t=tabs[active];if(!t)return;
@@ -461,11 +506,24 @@ function findAll(){const q=$("findq").value;if(!q)return[];
  let i=hay.indexOf(needle);
  while(i>=0){idx.push(i);i=hay.indexOf(needle,i+1)}return idx}
 function findCount(){$("findinfo").textContent=findAll().length+" 处"}
+function replaceOne(){const q=$("findq").value,r=$("replq").value;if(!q)return;
+ const sel=ta.value.slice(ta.selectionStart,ta.selectionEnd);
+ if(sel.toLowerCase()!==q.toLowerCase()){findStep(1);return}
+ ta.setRangeText(r,ta.selectionStart,ta.selectionEnd,"end");
+ ta.dispatchEvent(new Event("input"));findCount();findStep(1)}
+function replaceAll(){const q=$("findq").value,r=$("replq").value;if(!q)return;
+ const idx=findAll();if(!idx.length)return;
+ let out="",last=0;
+ for(const i of idx){out+=ta.value.slice(last,i)+r;last=i+q.length}
+ out+=ta.value.slice(last);
+ const pos=ta.selectionStart;ta.value=out;
+ ta.setSelectionRange(pos,pos);ta.dispatchEvent(new Event("input"));
+ $("findinfo").textContent="已替换 "+idx.length+" 处"}
 function findStep(dir){const q=$("findq").value,idx=findAll();if(!idx.length)return;
  let pos=dir>0?idx.find(i=>i>ta.selectionStart):[...idx].reverse().find(i=>i<ta.selectionStart);
  if(pos===undefined)pos=dir>0?idx[0]:idx[idx.length-1];
  ta.focus();ta.setSelectionRange(pos,pos+q.length);
- ta.scrollTop=Math.max(0,ta.value.slice(0,pos).split("\n").length*20.8-80);updateStatus()}
+ ta.scrollTop=Math.max(0,ta.value.slice(0,pos).split("\n").length*21-80);updateStatus()}
 
 /* ---------- preview ---------- */
 function togglePreview(){previewOn=!previewOn;
@@ -492,20 +550,49 @@ function renderMd(s){let h=esc(s);
  return h.split(/\n{2,}/).map(p=>/^<h\d|^<pre|^<li/.test(p)?p:"<p>"+p.replace(/\n/g,"<br>")+"</p>").join("")}
 
 /* ---------- search in files + quick open ---------- */
+async function pollJob(jid,onDone){
+ while(true){const d=await api("/api/job?id="+jid);
+  if(d.done){if(d.error)throw new Error(d.error);return d}
+  await new Promise(r=>setTimeout(r,800))}}
 async function doSearch(){const q=$("searchq").value;if(!q.trim())return;
  const scope=$("searchscope").value==="root"?"":cur;
  const params=new URLSearchParams({path:scope,q,
   case:$("searchcase").checked?1:0,regex:$("searchregex").checked?1:0,
-  word:$("searchword").checked?1:0});
- $("results").innerHTML='<div class="hit">搜索中…</div>';$("searchinfo").textContent="";
- try{const d=await api("/api/search?"+params);
-  $("searchinfo").textContent=d.hits.length+" 处"+(d.truncated?"（已截断，缩小范围再搜）":"")
-   +" · "+d.ms+"ms · 只搜文本文件";
-  $("results").innerHTML=d.hits.map(h=>
+  word:$("searchword").checked?1:0,exclude:getExcludes()});
+ $("results").innerHTML='<div class="hit">搜索中…（后台搜全部，不截断）</div>';
+ $("searchinfo").textContent="搜索中…";
+ const t0=Date.now();
+ try{const {job}=await api("/api/search/start?"+params);
+  let hits=[],off=0,meta=null;
+  while(true){const d=await api(`/api/job?id=${job}&offset=${off}`);
+   if(!d.done){$("searchinfo").textContent=
+     "搜索中… "+Math.round((Date.now()-t0)/1000)+"s";
+    await new Promise(r=>setTimeout(r,800));continue}
+   meta=d;hits=hits.concat(d.hits);off+=d.hits.length;
+   if(off>=d.total)break}
+  $("searchinfo").textContent=meta.total+" 处"
+   +(meta.truncated?"（超过 5000 处上限）":"")
+   +" · "+meta.ms+"ms · 只搜文本文件";
+  $("results").innerHTML=hits.map(h=>
    `<div class="hit" onclick="openFile('${esc(h.path)}',${h.line})">
     <span class="loc">${esc(h.path)}:${h.line}</span><br><code>${markHit(h.text,q)}</code></div>`).join("")
    ||'<div class="hit">没找到</div>'}
  catch(e){$("results").innerHTML='<div class="hit">'+esc(e.message)+"</div>"}}
+async function doGlobalReplace(){
+ const q=$("searchq").value,repl=$("greplq").value;
+ if(!q.trim()){alert("先填搜索词");return}
+ const scope=$("searchscope").value==="root"?"":cur;
+ const where=scope?("当前目录 "+scope):"根目录全部";
+ if(!confirm(`在${where}的文本文件里，把「${q}」全部替换为「${repl}」？\n此操作直接改文件，不可撤销。`))return;
+ $("searchinfo").textContent="替换中…";
+ try{const {job}=await api("/api/replace",{method:"POST",body:JSON.stringify(
+   {path:scope,q,repl,case:$("searchcase").checked,regex:$("searchregex").checked,
+    word:$("searchword").checked,exclude:getExcludes()})});
+  const d=await pollJob(job);
+  $("searchinfo").textContent=`已在 ${d.files} 个文件替换 ${d.count} 处`
+   +(d.truncated?"（文件数超过上限）":"");
+  doSearch()}
+ catch(e){$("searchinfo").textContent=e.message}}
 function markHit(text,q){let re;
  try{re=$("searchregex").checked?new RegExp(q,$("searchcase").checked?"g":"gi")
   :new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g,"\\$&"),$("searchcase").checked?"g":"gi")}
@@ -534,7 +621,7 @@ load("");
 """
 
 
-# Credential stores stay blocked only while there is NO password (design rule,
+# Credential stores stay blocked only while there is NO password (Ken's rule,
 # 2026-12-29: with a password on, everything is visible).
 BLOCKED_PARTS = {".ssh", ".gnupg", ".aws", ".file-manager-password", "auth.json"}
 BLOCKED_PREFIXES = (".config/opencode",)
@@ -566,7 +653,7 @@ def rel_of(p: Path) -> str:
     return "" if p == ROOT else p.relative_to(ROOT).as_posix()
 
 
-# Full-text search covers text files only .
+# Full-text search covers text files only (Ken, 2026-12-29).
 TEXT_EXTS = {
     "txt", "md", "markdown", "rst", "log", "csv", "tsv",
     "js", "mjs", "cjs", "ts", "tsx", "jsx", "vue", "svelte", "astro",
@@ -587,15 +674,28 @@ TEXT_NAMES = {"Dockerfile", "Makefile", "README", "LICENSE", "CHANGELOG",
 def is_text_file(p: Path) -> bool:
     return p.name in TEXT_NAMES or p.suffix.lstrip(".").lower() in TEXT_EXTS
 
+def content_type_of(f: Path) -> str:
+    ctype = mimetypes.guess_type(f.name)[0]
+    if ctype is None and is_text_file(f):
+        ctype = "text/plain"
+    ctype = ctype or "application/octet-stream"
+    if ctype.startswith("text/") or ctype in (
+            "application/json", "application/javascript",
+            "application/xml", "image/svg+xml"):
+        ctype += "; charset=utf-8"
+    return ctype
+
+
+
 
 def full_text_search(base: Path, query: str, case=False, regex=False,
-                     word=False, limit=300):
+                     word=False, limit=5000, excludes=None):
     """Search text files under base; returns (hits, truncated)."""
     started = time.time()
     if shutil.which("rg"):
         args = ["rg", "--line-number", "--no-heading", "--with-filename",
                 "--hidden", "--no-ignore", "--max-filesize", "2M",
-                "--max-count", "30", "--color", "never"]
+                "--max-count", "200", "--color", "never"]
         if not regex:
             args.append("-F")
         if not case:
@@ -606,25 +706,24 @@ def full_text_search(base: Path, query: str, case=False, regex=False,
             args += ["-g", f"*.{ext_name}"]
         for name in sorted(TEXT_NAMES):
             args += ["-g", name]
-        for skip in sorted(SKIP_DIRS | {".local", ".bun", ".opencode",
-                                        ".codex", ".pi", "agents",
-                                        "vnc-root", "profile", "cft_drivers",
-                                        "downloaded_files", "__pycache__"}):
+        base_rel = rel_of(base)
+        for skip in (DEFAULT_EXCLUDES if excludes is None else excludes):
+            if skip in Path(base_rel).parts:
+                continue  # searching inside it on purpose
             args += ["-g", f"!**/{skip}/**"]
         if not AUTH_PASSWORD:
             for part in sorted(BLOCKED_PARTS):
                 args += ["-g", f"!**/{part}/**", "-g", f"!**/{part}"]
             for pre in BLOCKED_PREFIXES:
                 args += ["-g", f"!{pre}/**"]
-        target = rel_of(base) or "."
+        target = base_rel or "."
         args += ["--", query, target]
-        # Stream rg output and stop early: the CF tunnel drops origin
-        # responses after ~10s, so cap search at 8s and return partial
-        # hits instead of a 502.
+        # Runs in a background job (frontend polls), so no tunnel
+        # ~10s response cap: search to completion, 180s safety cap.
         proc = subprocess.Popen(args, cwd=ROOT, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, text=True)
         lines, truncated = [], False
-        deadline = started + 6
+        deadline = started + 180
         import select as _select
         try:
             while True:
@@ -697,6 +796,104 @@ def parse_rg(out: str, limit: int):
     return hits
 
 
+def global_replace(base: Path, query: str, repl: str, case=False,
+                   regex=False, word=False, excludes=None):
+    """Replace in text files under base; returns (files, count, truncated)."""
+    import re as _re
+    pat = query if regex else _re.escape(query)
+    if word:
+        pat = r"\b(?:" + pat + r")\b"
+    try:
+        rx = _re.compile(pat, 0 if case else _re.IGNORECASE)
+    except _re.error as e:
+        raise ValueError(f"正则不对：{e}")
+    # candidate files via rg -l with same filters as search
+    files, truncated = [], False
+    if shutil.which("rg"):
+        args = ["rg", "-l", "--hidden", "--no-ignore", "--max-filesize", "2M"]
+        if not regex:
+            args.append("-F")
+        if not case:
+            args.append("-i")
+        if word:
+            args.append("-w")
+        for ext_name in sorted(TEXT_EXTS):
+            args += ["-g", f"*.{ext_name}"]
+        for name in sorted(TEXT_NAMES):
+            args += ["-g", name]
+        for skip in (DEFAULT_EXCLUDES if excludes is None else excludes):
+            if skip in Path(rel_of(base)).parts:
+                continue
+            args += ["-g", f"!**/{skip}/**"]
+        if not AUTH_PASSWORD:
+            for part in sorted(BLOCKED_PARTS):
+                args += ["-g", f"!**/{part}/**", "-g", f"!**/{part}"]
+            for pre in BLOCKED_PREFIXES:
+                args += ["-g", f"!{pre}/**"]
+        args += ["--", query, rel_of(base) or "."]
+        try:
+            out = subprocess.run(args, cwd=ROOT, capture_output=True,
+                                 text=True, timeout=180)
+            files = [ROOT / ln for ln in out.stdout.splitlines() if ln]
+        except subprocess.TimeoutExpired:
+            truncated = True
+    else:
+        files = [f for f in walk_files(base) if is_text_file(f)]
+    changed, total = 0, 0
+    for f in files[:2000]:
+        try:
+            if not f.is_file() or f.stat().st_size > MAX_EDIT:
+                continue
+            raw = f.read_bytes()
+            if b"\x00" in raw[:8192]:
+                continue
+            text = raw.decode("utf-8", errors="strict")
+        except (OSError, UnicodeDecodeError):
+            continue
+        new, n = rx.subn(repl, text)
+        if n and new != text:
+            tmp = f.with_name(f.name + ".tmp-save")
+            tmp.write_bytes(new.encode())
+            os.replace(tmp, f)
+            changed += 1
+            total += n
+    if len(files) > 2000:
+        truncated = True
+    return changed, total, truncated
+
+
+def parse_excludes(raw):
+    if raw is None:
+        return None
+    if isinstance(raw, list):
+        raw = ",".join(raw)
+    return [x.strip().strip("/") for x in str(raw).split(",")
+            if x.strip() and "/" not in x.strip().strip("/")]
+
+
+JOBS = {}
+
+
+def start_job(kind, fn):
+    jid = uuid.uuid4().hex[:12]
+    JOBS[jid] = {"kind": kind, "done": False, "result": None, "error": None,
+                 "started": time.time()}
+    # prune old jobs
+    for k in [k for k, v in JOBS.items()
+              if v["done"] and time.time() - v["started"] > 600]:
+        del JOBS[k]
+
+    def run():
+        try:
+            JOBS[jid]["result"] = fn()
+        except Exception as e:  # noqa: BLE001
+            JOBS[jid]["error"] = str(e)
+        JOBS[jid]["done"] = True
+
+    threading.Thread(target=run, daemon=True).start()
+    return jid
+
+
 def walk_files(base: Path, limit=8000):
     out = []
     for dirpath, dirnames, filenames in os.walk(base):
@@ -731,7 +928,7 @@ font-size:15px;cursor:pointer}button:active{opacity:.85}
 .err{color:#f48771;font-size:13px;margin-top:12px;min-height:18px}
 </style></head><body>
 <form class="card" id="f" autocomplete="on">
-<h1>文件管理</h1><div class="sub">登录后管理你的文件</div>
+<h1>文件管理</h1><div class="sub">请输入账号密码</div>
 <label>用户名</label><input type="text" id="u" name="username" autocomplete="username">
 <label>密码</label><input type="password" id="p" name="password" autocomplete="current-password">
 <div class="row"><input type="checkbox" id="remember" checked><label for="remember" style="margin:0">保存密码到浏览器本地，下次自动登录</label></div>
@@ -770,7 +967,7 @@ document.getElementById('f').addEventListener('submit',e=>{e.preventDefault();lo
 
 
 def render_home() -> bytes:
-    """可选主页：应用跳转列表，读同目录 apps.json。"""
+    """可选主页：应用跳转列表，读同目录 apps.json（FM_HOME_HOSTS 启用）。"""
     import html as _html
     apps = []
     try:
@@ -798,7 +995,7 @@ def render_home() -> bytes:
     page = """<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Home</title>
+<title>Bobo Home</title>
 <style>
 *{box-sizing:border-box}body{margin:0;min-height:100dvh;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;
 background:#1e1e1e;color:#ddd;padding:40px 20px}
@@ -825,11 +1022,11 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "FileManager/2.0"
 
     def log_message(self, fmt, *args):
-        # No operation logs by default ; FM_LOG=1 only
+        # No operation logs by default (Ken, 2026-12-29); FM_LOG=1 only
         # when troubleshooting.
         if os.environ.get("FM_LOG") == "1":
             # Method only, never the path: filenames are private even in
-            # troubleshooting logs .
+            # troubleshooting logs (Ken, 2026-12-29).
             sys.stderr.write("%s\n" % self.command)
 
     def send_json(self, obj, code=200):
@@ -906,8 +1103,7 @@ class Handler(BaseHTTPRequestHandler):
     def serve_file(self, f: Path, download=False):
         data = f.read_bytes()
         self.send_response(200)
-        self.send_header("Content-Type",
-                         mimetypes.guess_type(f.name)[0] or "application/octet-stream")
+        self.send_header("Content-Type", content_type_of(f))
         self.send_header("Cache-Control", "no-store")
         if download:
             self.send_header("Content-Disposition",
@@ -940,6 +1136,7 @@ class Handler(BaseHTTPRequestHandler):
                 "<D:displayname>" + xesc(f.name or "dav") + "</D:displayname>"
                 "<D:resourcetype>" + ("<D:collection/>" if is_dir else "") + "</D:resourcetype>"
                 + ("" if is_dir else "<D:getcontentlength>%d</D:getcontentlength>" % st.st_size)
+                + ("" if is_dir else "<D:getcontenttype>%s</D:getcontenttype>" % xesc(content_type_of(f)))
                 + "<D:getlastmodified>" + modified + "</D:getlastmodified>"
                 "</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>")
 
@@ -1095,7 +1292,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.dav_send(404)
             self.send_response(200)
             self.send_header("Content-Type",
-                             mimetypes.guess_type(f.name)[0] or "application/octet-stream")
+                             content_type_of(f))
             self.send_header("Content-Length", str(f.stat().st_size))
             self.end_headers()
             return
@@ -1134,7 +1331,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             if u.path == "/":
-                body = PAGE.encode()
+                body = PAGE.replace("__EXCLUDES_JSON__",
+                                json.dumps(DEFAULT_EXCLUDES)).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Cache-Control", "no-store")
@@ -1202,6 +1400,39 @@ class Handler(BaseHTTPRequestHandler):
                     regex=q.get("regex", ["0"])[0] == "1",
                     word=q.get("word", ["0"])[0] == "1")
                 self.send_json({"hits": hits, "truncated": truncated, "ms": ms})
+            elif u.path == "/api/search/start":
+                d = resolve(q.get("path", [""])[0])
+                if not d.is_dir():
+                    return self.send_json({"error": "不是目录"}, 400)
+                query = q.get("q", [""])[0]
+                if not query.strip():
+                    return self.send_json({"error": "搜索词为空"}, 400)
+                kw = dict(case=q.get("case", ["0"])[0] == "1",
+                          regex=q.get("regex", ["0"])[0] == "1",
+                          word=q.get("word", ["0"])[0] == "1",
+                          excludes=parse_excludes(q.get("exclude", [None])[0]))
+                jid = start_job("search",
+                                lambda: full_text_search(d, query, **kw))
+                self.send_json({"job": jid})
+            elif u.path == "/api/job":
+                job = JOBS.get(q.get("id", [""])[0])
+                if not job:
+                    return self.send_json({"error": "任务不存在或已过期"}, 404)
+                if not job["done"]:
+                    return self.send_json({"done": False})
+                if job["error"]:
+                    return self.send_json({"done": True, "error": job["error"]})
+                r = job["result"]
+                if job["kind"] == "search":
+                    hits, truncated, ms = r
+                    off = int(q.get("offset", ["0"])[0] or 0)
+                    self.send_json({"done": True, "hits": hits[off:off + 500],
+                                    "total": len(hits), "truncated": truncated,
+                                    "ms": ms})
+                else:
+                    files, count, truncated = r
+                    self.send_json({"done": True, "files": files,
+                                    "count": count, "truncated": truncated})
             elif u.path == "/api/download":
                 f = resolve(q.get("path", [""])[0])
                 if not f.is_file():
@@ -1259,6 +1490,20 @@ class Handler(BaseHTTPRequestHandler):
                 tmp.write_bytes(content)
                 os.replace(tmp, f)
                 self.send_json({"ok": True, "size": len(content)})
+            elif u.path == "/api/replace":
+                d = self.read_json()
+                base = resolve(d.get("path", ""))
+                if not base.is_dir():
+                    return self.send_json({"error": "不是目录"}, 400)
+                if not str(d.get("q", "")).strip():
+                    return self.send_json({"error": "搜索词为空"}, 400)
+                kw = dict(case=bool(d.get("case")),
+                          regex=bool(d.get("regex")),
+                          word=bool(d.get("word")),
+                          excludes=parse_excludes(d.get("exclude")))
+                jid = start_job("replace", lambda: global_replace(
+                    base, d["q"], d.get("repl", ""), **kw))
+                self.send_json({"job": jid})
             elif u.path == "/api/create":
                 d = self.read_json()
                 p = resolve(d["path"])
