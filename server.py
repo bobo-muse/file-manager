@@ -121,7 +121,7 @@ white-space:nowrap;font-weight:600;font-size:13px}
 #gutter{flex:0 0 52px;overflow:hidden;white-space:pre;text-align:right;padding:12px 9px 40px 0;
 color:var(--muted);font:13px/21px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
 border-right:1px solid var(--border);user-select:none}
-#codearea{flex:1;position:relative;min-width:0;min-height:0}
+#codearea{flex:1;position:relative;min-width:0;min-height:0;overflow:hidden}
 #hl,#ta{position:absolute;inset:0;letter-spacing:0;font-kerning:none;margin:0;padding:12px 12px 40px;border:0;outline:0;
 resize:none;overflow:auto;font:13px/21px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
 tab-size:2;white-space:pre}
