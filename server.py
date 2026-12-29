@@ -607,7 +607,9 @@ def full_text_search(base: Path, query: str, case=False, regex=False,
         for name in sorted(TEXT_NAMES):
             args += ["-g", name]
         for skip in sorted(SKIP_DIRS | {".local", ".bun", ".opencode",
-                                        ".codex", ".pi", "agents"}):
+                                        ".codex", ".pi", "agents",
+                                        "vnc-root", "profile", "cft_drivers",
+                                        "downloaded_files", "__pycache__"}):
             args += ["-g", f"!**/{skip}/**"]
         if not AUTH_PASSWORD:
             for part in sorted(BLOCKED_PARTS):
@@ -616,18 +618,42 @@ def full_text_search(base: Path, query: str, case=False, regex=False,
                 args += ["-g", f"!{pre}/**"]
         target = rel_of(base) or "."
         args += ["--", query, target]
+        # Stream rg output and stop early: the CF tunnel drops origin
+        # responses after ~10s, so cap search at 8s and return partial
+        # hits instead of a 502.
+        proc = subprocess.Popen(args, cwd=ROOT, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, text=True)
+        lines, truncated = [], False
+        deadline = started + 6
+        import select as _select
         try:
-            proc = subprocess.run(args, cwd=ROOT, capture_output=True,
-                                  text=True, timeout=25)
-        except subprocess.TimeoutExpired as e:
-            out = (e.stdout or b"").decode("utf-8", "replace") \
-                if isinstance(e.stdout, bytes) else (e.stdout or "")
-            return parse_rg(out, limit), True, int((time.time() - started) * 1000)
-        if proc.returncode not in (0, 1):
-            msg = (proc.stderr.strip().splitlines() or ["搜索失败"])[0]
-            raise ValueError(msg)
-        hits = parse_rg(proc.stdout, limit)
-        return hits, len(hits) >= limit, int((time.time() - started) * 1000)
+            while True:
+                remain = deadline - time.time()
+                if remain <= 0:
+                    truncated = True
+                    break
+                ready, _, _ = _select.select([proc.stdout], [], [],
+                                             min(remain, 0.5))
+                if not ready:
+                    if proc.poll() is not None:
+                        break
+                    continue
+                line = proc.stdout.readline()
+                if not line:
+                    break
+                lines.append(line)
+                if len(lines) >= limit * 2:
+                    truncated = True
+                    break
+        finally:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            proc.wait()
+        hits = parse_rg("".join(lines), limit)
+        return hits, truncated or len(hits) >= limit, \
+            int((time.time() - started) * 1000)
     # Fallback: pure-Python scan, same text-only rule.
     pattern = re.compile(query if regex else re.escape(query),
                          0 if case else re.IGNORECASE)
@@ -744,7 +770,7 @@ document.getElementById('f').addEventListener('submit',e=>{e.preventDefault();lo
 
 
 def render_home() -> bytes:
-    """可选主页：应用跳转列表，读同目录 apps.json（FM_HOME_HOSTS 指定域名）。"""
+    """可选主页：应用跳转列表，读同目录 apps.json。"""
     import html as _html
     apps = []
     try:
@@ -799,10 +825,11 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "FileManager/2.0"
 
     def log_message(self, fmt, *args):
-        # No operation logs by default; FM_LOG=1 only when troubleshooting.
+        # No operation logs by default ; FM_LOG=1 only
+        # when troubleshooting.
         if os.environ.get("FM_LOG") == "1":
             # Method only, never the path: filenames are private even in
-            # troubleshooting logs.
+            # troubleshooting logs .
             sys.stderr.write("%s\n" % self.command)
 
     def send_json(self, obj, code=200):
